@@ -1,18 +1,16 @@
+
 package app.nova
 
 import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.media.AudioAttributes
-import android.media.MediaPlayer
 import android.os.Bundle
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
-import android.util.Base64
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -59,7 +57,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.File
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
@@ -67,6 +64,10 @@ import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 
+// 1. PASTE YOUR GOOGLE AI STUDIO (GEMINI) API KEY HERE:
+private const val GEMINI_API_KEY = "PASTE_YOUR_GEMINI_API_KEY_HERE"
+
+// 2. YOUR MAKE.COM WEBHOOK (For Sheets, Calendar, Plug, Echo Music):
 private const val MAKE_WEBHOOK_URL = "https://make.com"
 
 class MainActivity : ComponentActivity() {
@@ -74,8 +75,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         val autoListen = intent?.getBooleanExtra("auto_listen", false) ?: false
-        val reminderEvent = intent?.getStringExtra("reminder_event") ?: ""
-        setContent { NovaApp(initialListen = autoListen, reminderEvent = reminderEvent) }
+        setContent { NovaApp(initialListen = autoListen) }
     }
 }
 
@@ -121,136 +121,132 @@ fun saveTasks(ctx: Context, list: List<Task>) {
     ctx.getSharedPreferences("nova", Context.MODE_PRIVATE).edit().putString("tasks", a.toString()).apply()
 }
 
-data class NovaBrainResponse(
-    val reply: String,
-    val action: String = "chat",
-    val target: String = "",
-    val audioUrl: String = "",
-    val audioBase64: String = ""
-)
+data class NovaDecision(val reply: String, val action: String = "chat", val target: String = "")
 
-fun sendToMakeBrain(userSpeech: String, currentTasks: List<Task>): NovaBrainResponse {
+fun askGeminiDirectly(userSpeech: String, currentTasks: List<Task>): NovaDecision {
+    if (!GEMINI_API_KEY.startsWith("AIza")) {
+        return NovaDecision("Yo bro, paste your Gemini API key in MainActivity first!")
+    }
     return try {
-        val url = URL(MAKE_WEBHOOK_URL)
-        val conn = (url.openConnection() as HttpURLConnection).apply {
+        val host = "https://googleapis.com"
+        val path = "/v1beta/models/gemini-2.5-flash:generateContent?key=$GEMINI_API_KEY"
+        val conn = (URL("https://$host$path").openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
             setRequestProperty("Content-Type", "application/json; charset=UTF-8")
             doOutput = true
             connectTimeout = 15000
-            readTimeout = 25000
+            readTimeout = 20000
         }
-        val payload = JSONObject().apply {
-            put("query", userSpeech)
-            put("todos", JSONArray(currentTasks.map { "${it.title} (${if (it.done) "Done" else "Pending"})" }))
-        }
-        OutputStreamWriter(conn.outputStream).use { it.write(payload.toString()) }
 
-        val responseText = conn.inputStream.bufferedReader().use { it.readText() }
-        val json = JSONObject(responseText)
-        NovaBrainResponse(
-            reply = json.optString("reply", "Sorted, bro."),
-            action = json.optString("action", "chat"),
-            target = json.optString("target", ""),
-            audioUrl = json.optString("audioUrl", ""),
-            audioBase64 = json.optString("audioBase64", "")
+        val prompt = """
+            You are NOVA, an AI assistant with the personality of a Mumbai Bandra baddie mixed with an American hip-hop rapper.
+            Speak naturally in Hinglish (mixing Hindi slang like bro, scene, macha, sorted, kya bolti, bas kar with American hip-hop slang like yo, bet, no cap, say less, vibe check).
+            Keep replies punchy (1-2 sentences max).
+            Respond ONLY in raw JSON (no markdown backticks):
+            {"action":"chat","target":"","reply":"your spoken reply"}
+            Valid actions: "chat", "add_todo", "complete_todo", "add_calendar", "plug_on", "plug_off", "play_music".
+            Current To-Do list: ${currentTasks.joinToString { "${it.title} (${if (it.done) "Done" else "Pending"})" }}
+            User said: $userSpeech
+        """.trimIndent()
+
+        val body = JSONObject().put(
+            "contents", JSONArray().put(
+                JSONObject().put("parts", JSONArray().put(JSONObject().put("text", prompt)))
+            )
         )
+        OutputStreamWriter(conn.outputStream).use { it.write(body.toString()) }
+
+        val raw = conn.inputStream.bufferedReader().use { it.readText() }
+        val text = JSONObject(raw)
+            .getJSONArray("candidates").getJSONObject(0)
+            .getJSONObject("content").getJSONArray("parts").getJSONObject(0)
+            .getString("text")
+            .replace("```json", "").replace("```", "").trim()
+
+        val parsed = JSONObject(text)
+        val decision = NovaDecision(
+            reply = parsed.optString("reply", "Sorted, bro."),
+            action = parsed.optString("action", "chat"),
+            target = parsed.optString("target", "")
+        )
+
+        // Fire Make.com webhook in background if an external action is triggered
+        if (decision.action != "chat" && MAKE_WEBHOOK_URL.startsWith("http")) {
+            try {
+                val makeConn = (URL(MAKE_WEBHOOK_URL).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+                    doOutput = true
+                    connectTimeout = 5000
+                }
+                val hookJson = JSONObject()
+                    .put("query", userSpeech)
+                    .put("action", decision.action)
+                    .put("target", decision.target)
+                OutputStreamWriter(makeConn.outputStream).use { it.write(hookJson.toString()) }
+                makeConn.responseCode
+            } catch (_: Exception) {}
+        }
+
+        decision
     } catch (e: Exception) {
-        NovaBrainResponse("Network scene is off right now, check Wi-Fi or Make webhook.")
+        NovaDecision("Yo, check my Gemini API key or Wi-Fi connection, bro.")
     }
 }
 
 @Composable
-fun NovaApp(initialListen: Boolean = false, reminderEvent: String = "") {
+fun NovaApp(initialListen: Boolean = false) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    var orb by remember { mutableStateOf(initialListen || reminderEvent.isNotBlank()) }
+    var orb by remember { mutableStateOf(initialListen) }
     var statusText by remember { mutableStateOf("Bol bro, I'm listening...") }
     var isSpeaking by remember { mutableStateOf(false) }
-    var activePlayer by remember { mutableStateOf<MediaPlayer?>(null) }
 
     val tasks = remember { mutableStateListOf<Task>().apply { addAll(loadTasks(ctx)) } }
     fun persistTasks() = saveTasks(ctx, tasks.toList())
 
-    // Fallback Female Neural TTS
+    // Best Female Neural Voice Setup
     val tts = remember {
         var engine: TextToSpeech? = null
         engine = TextToSpeech(ctx) { status ->
             if (status == TextToSpeech.SUCCESS) {
                 engine?.language = Locale("en", "IN")
-                val femaleVoice = engine?.voices?.firstOrNull { v ->
-                    v.locale.language == "en" &&
-                    (v.name.contains("ene", ignoreCase = true) ||
-                     v.name.contains("enc", ignoreCase = true) ||
-                     v.name.contains("sfg", ignoreCase = true) ||
-                     v.name.contains("female", ignoreCase = true))
-                }
+                val femaleVoice = engine?.voices
+                    ?.filter { it.locale.language == "en" }
+                    ?.sortedByDescending { it.quality }
+                    ?.firstOrNull { v ->
+                        val n = v.name.lowercase()
+                        n.contains("ene") || n.contains("enc") || n.contains("sfg") || n.contains("female")
+                    }
                 if (femaleVoice != null) engine?.voice = femaleVoice
-                engine?.setSpeechRate(1.05f)
-                engine?.setPitch(1.08f)
+                engine?.setSpeechRate(1.06f)
+                engine?.setPitch(1.14f)
             }
         }
         engine
     }
-
-    fun stopAllAudio() {
-        tts?.stop()
-        try {
-            activePlayer?.stop()
-            activePlayer?.release()
-        } catch (_: Exception) {}
-        activePlayer = null
-        isSpeaking = false
-    }
-
-    DisposableEffect(Unit) {
-        onDispose {
-            stopAllAudio()
-            tts?.shutdown()
-        }
-    }
-
-    fun speakFallbackTts(text: String, followUpListen: (() -> Unit)? = null) {
-        statusText = text
-        isSpeaking = true
-        tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-            override fun onStart(utteranceId: String?) {}
-            override fun onDone(utteranceId: String?) {
-                scope.launch(Dispatchers.Main) {
-                    isSpeaking = false
-                    if (followUpListen != null) {
-                        followUpListen()
-                    } else {
-                        delay(1400)
-                        orb = false
-                    }
-                }
-            }
-            override fun onError(utteranceId: String?) {
-                scope.launch(Dispatchers.Main) {
-                    isSpeaking = false
-                    orb = false
-                }
-            }
-        })
-        tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "NOVA_REPLY")
-    }
-
-    // Plays Custom Cloned Voice (URL or Base64 MP3) via MediaPlayer, falls back to TTS if empty
-    fun playClonedOrTts(res: NovaBrainResponse, followUpListen: (() -> Unit)? = null) {
-        stopAllAudio()
-        statusText = res.reply
-
-        val hasCustomAudio = res.audioUrl.startsWith("http") || res.audioBase64.isNotBlank()
-        if (!hasCustomAudio) {
-            speakFallbackTts(res.reply, followUpListen)
-            return
-        }
-
-        try {
-            isSpeaking = true
-            val mp = MediaPlayer().apply {
-                setAudioAttributes(
+Column(Modifier.fillMaxSize().padding(horizontal = 32.dp, vertical = 20.dp)) {
+Text("✦  N O V A", color = Violet, fontSize = 14.sp)
+Row(Modifier.weight(1f).fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+Column(Modifier.weight(1f)) {
+Row(verticalAlignment = Alignment.Bottom) {
+Text(now.format(DateTimeFormatter.ofPattern("hh:mm")), color = Soft, fontSize = 72.sp, fontWeight = FontWeight.Bold)
+Spacer(Modifier.width(8.dp))
+Text(now.format(DateTimeFormatter.ofPattern("a")), color = Violet, fontSize = 20.sp, modifier = Modifier.padding(bottom = 12.dp))
+}
+Text(now.format(DateTimeFormatter.ofPattern("EEE, d MMM yyyy")), color = Soft, fontSize = 18.sp, letterSpacing = 3.sp)
+Spacer(Modifier.height(16.dp))
+Text(wx, color = Violet, fontSize = 16.sp)
+}
+Spacer(Modifier.width(32.dp))
+Column(
+Modifier.weight(1f).background(Color(0x1AB794F6), RoundedCornerShape(24.dp)).padding(16.dp)
+) {
+Row(verticalAlignment = Alignment.CenterVertically) {
+Text("To-Do List", color = Violet, fontSize = 20.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+Text("+", color = Violet, fontSize = 30.sp, modifier = Modifier.clickable { adding = !adding }.padding(horizontal = 12.dp))
+}
 if (adding) {
 BasicTextField(
 value = draft,
@@ -344,3 +340,4 @@ modifier = Modifier
 }
 }
 }
+

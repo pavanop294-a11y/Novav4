@@ -5,7 +5,7 @@ plugins {
 }
 android {
     namespace = "app.nova"
-    compileSdk = 34
+    compileSdk = 35
     defaultConfig {
         applicationId = "app.nova"
         minSdk = 26

@@ -57,7 +57,7 @@ fun NovaApp() {
     var orb by remember { mutableStateOf(false) }
     Box(Modifier.fillMaxSize().background(Color.Black).clickable { orb = !orb }) {
         Crossfade(targetState = orb, animationSpec = tween(500), label = "mode") {
-            if (it) Orb() else Dashboard()
+            if (it) Orb() else DashboardLandscape()
         }
     }
 }

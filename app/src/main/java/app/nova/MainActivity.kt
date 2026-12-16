@@ -239,44 +239,225 @@ fun NovaApp(initialListen: Boolean = false) {
                     orb = false
                 }
             }
-
             override fun onResults(results: Bundle?) {
                 val spoken = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull() ?: ""
                 if (spoken.isBlank()) {
                     orb = false
-RepeatMode.Reverse), label = "pulse"
-)
-val blink by t.animateFloat(
-1f, 1f,
-infiniteRepeatable(keyframes { durationMillis = 4000; 1f at 0; 1f at 3700; 0.1f at 3850; 1f at 4000 }),
-label = "blink"
-)
-Box(Modifier.fillMaxSize()) {
-Canvas(Modifier.fillMaxSize()) {
-val c = center
-val r = size.minDimension * 0.32f * pulse
-val cols = listOf(Color(0xFFFF4FA3), Color(0xFF8A4DFF), Color(0xFF3D6BFF), Color(0xFF22E6FF), Color(0xFFFF4FA3))
-rotate(spin, c) {
-for ((w, a) in listOf(48f to 0.08f, 28f to 0.16f, 14f to 0.32f)) {
-drawCircle(
-brush = Brush.sweepGradient(cols.map { it.copy(alpha = a) }, c),
-radius = r, center = c, style = Stroke(w)
-)
+                    return
+                }
+                statusText = "“$spoken”"
+
+                scope.launch {
+                    val result = withContext(Dispatchers.IO) {
+                        sendToMakeBrain(spoken, tasks.toList())
+                    }
+
+                    if (result.action == "add_todo" && result.target.isNotBlank()) {
+                        tasks.add(Task(result.target, false))
+                        persistTasks()
+                    } else if (result.action == "complete_todo" && result.target.isNotBlank()) {
+                        val idx = tasks.indexOfFirst { it.title.contains(result.target, ignoreCase = true) }
+                        if (idx != -1) {
+                            tasks[idx] = tasks[idx].copy(done = true)
+                            persistTasks()
+                        }
+                    }
+
+                    speakAndClose(result.reply)
+                }
+            }
+
+            override fun onEvent(eventType: Int, params: Bundle?) {}
+        })
+
+        speechRecognizer.startListening(intent)
+    }
+
+    val micPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) startVoiceSession() else statusText = "Mic permission needed, bro"
+    }
+
+    fun triggerNova() {
+        val hasPerm = ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        if (hasPerm) startVoiceSession() else micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+    }
+
+    LaunchedEffect(initialListen) {
+        if (initialListen) triggerNova()
+    }
+
+    Box(
+        Modifier
+            .fillMaxSize()
+            .background(Color.Black)
+            .clickable {
+                if (orb) {
+                    speechRecognizer.cancel()
+                    tts?.stop()
+                    isSpeaking = false
+                    orb = false
+                } else {
+                    triggerNova()
+                }
+            }
+    ) {
+        Crossfade(targetState = orb, animationSpec = tween(500), label = "mode") { isOrb ->
+            if (isOrb) {
+                Orb(statusText = statusText, isSpeaking = isSpeaking)
+            } else {
+                DashboardLandscape(tasks = tasks, onPersist = { persistTasks() })
+            }
+        }
+    }
 }
-drawCircle(brush = Brush.sweepGradient(cols, c), radius = r, center = c, style = Stroke(5f))
+
+fun fetchWeather(): String = try {
+    val host = "https://open-meteo.com"
+    val path = "/v1/forecast?latitude=22.8173&longitude=70.8377&current=temperature_2m,weather_code"
+    val c = JSONObject(URL("https://$host$path").readText()).getJSONObject("current")
+    val d = when (c.getInt("weather_code")) {
+        0 -> "Clear"
+        1, 2 -> "Partly cloudy"
+        3 -> "Overcast"
+        45, 48 -> "Fog"
+        in 51..67 -> "Rain"
+        in 71..77 -> "Snow"
+        in 80..82 -> "Showers"
+        in 95..99 -> "Thunderstorm"
+        else -> "—"
+    }
+    "${Math.round(c.getDouble("temperature_2m"))}°C · $d · Morbi"
+} catch (e: Exception) {
+    "Weather offline"
 }
-drawCircle(color = Color.Black, radius = r - 3f, center = c)
-val w = r * 0.2f
-val h = r * 0.36f * blink
-for (dx in listOf(-0.28f, 0.28f)) {
-drawOval(Color.White, Offset(c.x + r * dx - w / 2, c.y - h / 2), Size(w, h))
+
+@Composable
+fun DashboardLandscape(tasks: MutableList<Task>, onPersist: () -> Unit) {
+    val now by produceState(LocalDateTime.now()) {
+        while (true) { value = LocalDateTime.now(); delay(1000) }
+    }
+    val wx by produceState("Loading weather…") {
+        while (true) { value = withContext(Dispatchers.IO) { fetchWeather() }; delay(30 * 60_000L) }
+    }
+    var adding by remember { mutableStateOf(false) }
+    var draft by remember { mutableStateOf("") }
+    val focus = remember { FocusRequester() }
+    LaunchedEffect(adding) { if (adding) focus.requestFocus() }
+
+    fun submit() {
+        if (draft.isNotBlank()) { tasks.add(Task(draft.trim(), false)); onPersist() }
+        draft = ""; adding = false
+    }
+
+    Column(Modifier.fillMaxSize().padding(horizontal = 32.dp, vertical = 20.dp)) {
+        Text("✦  N O V A", color = Violet, fontSize = 14.sp)
+        Row(Modifier.weight(1f).fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Row(verticalAlignment = Alignment.Bottom) {
+                    Text(now.format(DateTimeFormatter.ofPattern("hh:mm")), color = Soft, fontSize = 72.sp, fontWeight = FontWeight.Bold)
+                    Spacer(Modifier.width(8.dp))
+                    Text(now.format(DateTimeFormatter.ofPattern("a")), color = Violet, fontSize = 20.sp, modifier = Modifier.padding(bottom = 12.dp))
+                }
+                Text(now.format(DateTimeFormatter.ofPattern("EEE, d MMM yyyy")), color = Soft, fontSize = 18.sp, letterSpacing = 3.sp)
+                Spacer(Modifier.height(16.dp))
+                Text(wx, color = Violet, fontSize = 16.sp)
+            }
+            Spacer(Modifier.width(32.dp))
+            Column(
+                Modifier.weight(1f).background(Color(0x1AB794F6), RoundedCornerShape(24.dp)).padding(16.dp)
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("To-Do List", color = Violet, fontSize = 20.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                    Text("+", color = Violet, fontSize = 30.sp, modifier = Modifier.clickable { adding = !adding }.padding(horizontal = 12.dp))
+                }
+                if (adding) {
+                    BasicTextField(
+                        value = draft,
+                        onValueChange = { draft = it },
+                        singleLine = true,
+                        textStyle = TextStyle(color = Soft, fontSize = 16.sp),
+                        cursorBrush = SolidColor(Violet),
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                        keyboardActions = KeyboardActions(onDone = { submit() }),
+                        modifier = Modifier.fillMaxWidth().focusRequester(focus).padding(vertical = 8.dp),
+                        decorationBox = { inner ->
+                            Box {
+                                if (draft.isEmpty()) Text("Type a task, then tap Done", color = Color(0x88E9D8FD), fontSize = 16.sp)
+                                inner()
+                            }
+                        }
+                    )
+                }
+                Column(Modifier.heightIn(max = 220.dp).verticalScroll(rememberScrollState())) {
+                    tasks.forEachIndexed { i, t ->
+                        Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Row(
+                                Modifier.weight(1f).clickable { tasks[i] = t.copy(done = !t.done); onPersist() },
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(if (t.done) "●" else "○", color = Violet, fontSize = 18.sp)
+                                Spacer(Modifier.width(12.dp))
+                                Text(
+                                    t.title, color = if (t.done) Violet else Soft, fontSize = 16.sp,
+                                    textDecoration = if (t.done) TextDecoration.LineThrough else null
+                                )
+                            }
+                            Text("✕", color = Violet, fontSize = 16.sp, modifier = Modifier.clickable { tasks.removeAt(i); onPersist() }.padding(8.dp))
+                        }
+                    }
+                }
+            }
+        }
+        val q = quotes[(now.toLocalDate().toEpochDay() % quotes.size).toInt()]
+        Text(
+            "“ $q ”", color = Soft, fontSize = 16.sp,
+            fontStyle = FontStyle.Italic, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth()
+        )
+    }
 }
-}
-if (statusText.isNotBlank()) {
-Text(
-text = statusText,
-color = Soft.copy(alpha = 0.85f),
-fontSize = 15.sp,
+
+@Composable
+fun Orb(statusText: String = "", isSpeaking: Boolean = false) {
+    val t = rememberInfiniteTransition(label = "orb")
+    val spin by t.animateFloat(0f, 360f, infiniteRepeatable(tween(if (isSpeaking) 3000 else 8000, easing = LinearEasing)), label = "spin")
+    val pulse by t.animateFloat(
+        if (isSpeaking) 0.92f else 0.97f,
+        if (isSpeaking) 1.08f else 1.03f,
+        infiniteRepeatable(tween(if (isSpeaking) 350 else 1800, easing = FastOutSlowInEasing), RepeatMode.Reverse), label = "pulse"
+    )
+    val blink by t.animateFloat(
+        1f, 1f,
+        infiniteRepeatable(keyframes { durationMillis = 4000; 1f at 0; 1f at 3700; 0.1f at 3850; 1f at 4000 }),
+        label = "blink"
+    )
+    Box(Modifier.fillMaxSize()) {
+        Canvas(Modifier.fillMaxSize()) {
+            val c = center
+            val r = size.minDimension * 0.32f * pulse
+            val cols = listOf(Color(0xFFFF4FA3), Color(0xFF8A4DFF), Color(0xFF3D6BFF), Color(0xFF22E6FF), Color(0xFFFF4FA3))
+            rotate(spin, c) {
+                for ((w, a) in listOf(48f to 0.08f, 28f to 0.16f, 14f to 0.32f)) {
+                    drawCircle(
+                        brush = Brush.sweepGradient(cols.map { it.copy(alpha = a) }, c),
+                        radius = r, center = c, style = Stroke(w)
+                    )
+                }
+                drawCircle(brush = Brush.sweepGradient(cols, c), radius = r, center = c, style = Stroke(5f))
+            }
+            drawCircle(color = Color.Black, radius = r - 3f, center = c)
+            val w = r * 0.2f
+            val h = r * 0.36f * blink
+            for (dx in listOf(-0.28f, 0.28f)) {
+                drawOval(Color.White, Offset(c.x + r * dx - w / 2, c.y - h / 2), Size(w, h))
+            }
+        }
+        if (statusText.isNotBlank()) {
+            Text(
+                text = statusText,
+                color = Soft.copy(alpha = 0.85f),
+                fontSize = 15.sp,
 textAlign = TextAlign.Center,
 modifier = Modifier
 .align(Alignment.BottomCenter)

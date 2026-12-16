@@ -168,3 +168,57 @@ fun Orb() {
         }
     }
 }
+@Composable
+fun DashboardLandscape() {
+    val now by produceState(LocalDateTime.now()) {
+        while (true) { value = LocalDateTime.now(); delay(1000) }
+    }
+    val wx by produceState("Loading weather…") {
+        while (true) { value = withContext(Dispatchers.IO) { fetchWeather() }; delay(30 * 60_000L) }
+    }
+    val tasks = remember {
+        mutableStateListOf(
+            "Revise Eco Ch.4" to false, "Gym – Push Day" to false,
+            "Finish BK Ledger" to false, "Plan next week schedule" to false
+        )
+    }
+    Column(Modifier.fillMaxSize().padding(horizontal = 32.dp, vertical = 20.dp)) {
+        Text("✦  N O V A", color = Violet, fontSize = 14.sp)
+        Row(Modifier.weight(1f).fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Row(verticalAlignment = Alignment.Bottom) {
+                    Text(now.format(DateTimeFormatter.ofPattern("hh:mm")), color = Soft, fontSize = 72.sp, fontWeight = FontWeight.Bold)
+                    Spacer(Modifier.width(8.dp))
+                    Text(now.format(DateTimeFormatter.ofPattern("a")), color = Violet, fontSize = 20.sp, modifier = Modifier.padding(bottom = 12.dp))
+                }
+                Text(now.format(DateTimeFormatter.ofPattern("EEE, d MMM yyyy")), color = Soft, fontSize = 18.sp, letterSpacing = 3.sp)
+                Spacer(Modifier.height(16.dp))
+                Text(wx, color = Violet, fontSize = 16.sp)
+            }
+            Spacer(Modifier.width(32.dp))
+            Column(
+                Modifier.weight(1f).background(Color(0x1AB794F6), RoundedCornerShape(24.dp)).padding(16.dp)
+            ) {
+                Text("To-Do List", color = Violet, fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
+                Spacer(Modifier.height(6.dp))
+                tasks.forEachIndexed { i, (title, done) ->
+                    Row(
+                        Modifier.fillMaxWidth().clickable { tasks[i] = title to !done }.padding(vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(if (done) "●" else "○", color = Violet, fontSize = 18.sp)
+                        Spacer(Modifier.width(12.dp))
+                        Text(
+                            title, color = if (done) Violet else Soft, fontSize = 16.sp,
+                            textDecoration = if (done) TextDecoration.LineThrough else null
+                        )
+                    }
+                }
+            }
+        }
+        Text(
+            "“ ${quotes[now.dayOfYear % quotes.size]} ”", color = Soft, fontSize = 16.sp,
+            fontStyle = FontStyle.Italic, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth()
+        )
+    }
+}

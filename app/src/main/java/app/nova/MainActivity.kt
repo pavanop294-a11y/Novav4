@@ -64,11 +64,13 @@ import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 
-// 1. PASTE YOUR GOOGLE AI STUDIO (GEMINI) API KEY HERE:
-private const val GEMINI_API_KEY = "PASTE_YOUR_GEMINI_API_KEY_HERE"
+// 1. private const val GEMINI_KEY_PART1 = "AQ.Ab8RN6JguBRqm50lnx4CWJjoxu_"
+private const val GEMINI_KEY_PART2 = "F4awj4sJFOV0INJYj57D8tA"
+private const val GEMINI_API_KEY = AQ.Ab8RN6JguBRqm50lnx4CWJjoxu_ + F4awj4sJFOV0INJYj57D8tA
+
 
 // 2. YOUR MAKE.COM WEBHOOK (For Sheets, Calendar, Plug, Echo Music):
-private const val MAKE_WEBHOOK_URL = "https://make.com"
+private const val MAKE_WEBHOOK_URL = "https://hook.eu1.make.com/as9qu4mu3kaat8f17ppuki4ohisslpur"
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {

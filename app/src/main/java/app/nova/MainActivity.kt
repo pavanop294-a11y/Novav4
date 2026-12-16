@@ -64,7 +64,7 @@ import java.time.format.DateTimeFormatter
 import java.util.Locale
 
 // PASTE YOUR MAKE.COM WEBHOOK URL HERE
-private const val MAKE_WEBHOOK_URL = "YOUR_MAKE_COM_WEBHOOK_URL_HERE"
+private const val MAKE_WEBHOOK_URL = "https://hook.eu1.make.com/bu78aq5vysvgzk8b195jci91a0yxlcai"
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {

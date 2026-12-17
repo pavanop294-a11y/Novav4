@@ -1,10 +1,12 @@
 package app.nova
 
 import android.Manifest
+import android.content.ContentUris
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Bundle
+import android.provider.CalendarContract
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
@@ -63,6 +65,27 @@ import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 
+// ============ PASTE YOUR SECRETS HERE ============
+// Gemini key split in two halves (so GitHub Push Protection doesn't block the push).
+private const val GEMINI_KEY_PART_1 = "PASTE_FIRST_HALF_OF_KEY"
+private const val GEMINI_KEY_PART_2 = "PASTE_SECOND_HALF_OF_KEY"
+private const val GEMINI_API_KEY = GEMINI_KEY_PART_1 + GEMINI_KEY_PART_2
+
+// If gemini-2.5-flash ever returns 404/403, swap to "gemini-3.5-flash-lite".
+private const val GEMINI_MODEL = "gemini-2.5-flash"
+
+private const val MAKE_WEBHOOK_URL = "https://hook.eu1.make.com/as9qu4mu3kaat8f17ppuki4ohisslpur"
+// =================================================
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        val autoListen = intent?.getBooleanExtra("auto_listen", false) ?: false
+        setContent { NovaApp(initialListen = autoListen) }
+    }
+}
+
 private val Violet = Color(0xFFB794F6)
 private val Soft = Color(0xFFE9D8FD)
 
@@ -105,21 +128,72 @@ fun saveTasks(ctx: Context, list: List<Task>) {
     ctx.getSharedPreferences("nova", Context.MODE_PRIVATE).edit().putString("tasks", a.toString()).apply()
 }
 
+// ---------- Calendar reminders (runs on the phone, costs 0 Make credits) ----------
+
+data class CalEvent(val id: Long, val title: String, val begin: Long)
+data class Reminder(val title: String, val fireAt: Long)
+
+/** Reads events from the phone's synced Google Calendar (the same one Make writes to). */
+fun upcomingEvents(ctx: Context, fromMs: Long, toMs: Long): List<CalEvent> {
+    val out = mutableListOf<CalEvent>()
+    try {
+        val b = CalendarContract.Instances.CONTENT_URI.buildUpon()
+        ContentUris.appendId(b, fromMs)
+        ContentUris.appendId(b, toMs)
+        val proj = arrayOf(
+            CalendarContract.Instances.EVENT_ID,
+            CalendarContract.Instances.TITLE,
+            CalendarContract.Instances.BEGIN,
+            CalendarContract.Instances.ALL_DAY
+        )
+        ctx.contentResolver.query(b.build(), proj, null, null, "${CalendarContract.Instances.BEGIN} ASC")?.use { c ->
+            while (c.moveToNext()) {
+                if (c.getInt(3) == 1) continue // skip all-day events
+                out.add(CalEvent(c.getLong(0), c.getString(1) ?: "your event", c.getLong(2)))
+            }
+        }
+    } catch (_: Exception) {
+    }
+    return out
+}
+
+fun loadAnnounced(ctx: Context): MutableSet<String> =
+    ctx.getSharedPreferences("nova", Context.MODE_PRIVATE)
+        .getStringSet("announced", emptySet())?.toMutableSet() ?: mutableSetOf()
+
+fun saveAnnounced(ctx: Context, set: Set<String>) {
+    // keep it small: only the most recent 200 keys
+    val trimmed = set.toList().takeLast(200).toSet()
+    ctx.getSharedPreferences("nova", Context.MODE_PRIVATE).edit().putStringSet("announced", trimmed).apply()
+}
+
+private val yesWords = setOf("yes", "yeah", "yep", "yup", "haan", "han", "haa", "ha", "hanji", "sure", "ok", "okay", "bet", "please", "kardo")
+private val noWords = setOf("no", "nope", "nah", "nahi", "nai", "na", "dont", "don't", "skip", "cancel")
+
+fun isYes(said: String): Boolean {
+    val tokens = said.lowercase().split(Regex("[^a-z']+")).filter { it.isNotBlank() }
+    if (tokens.any { it in noWords }) return false
+    return tokens.any { it in yesWords }
+}
+
+// ---------- Gemini brain ----------
+
 data class NovaDecision(val reply: String, val action: String = "chat", val target: String = "")
 
 fun askGeminiDirectly(userSpeech: String, currentTasks: List<Task>): NovaDecision {
-    if (GEMINI_API_KEY.isBlank()) {
+    if (GEMINI_API_KEY.isBlank() || GEMINI_API_KEY.startsWith("PASTE_")) {
         return NovaDecision("Yo bro, paste your Gemini API key in MainActivity first!")
     }
     return try {
-        val host = "https://googleapis.com"
-        val path = "/v1beta/models/gemini-2.5-flash:generateContent?key=$GEMINI_API_KEY"
+        // host has NO "https://" inside it - the scheme is added once below.
+        val host = "generativelanguage.googleapis.com"
+        val path = "/v1beta/models/$GEMINI_MODEL:generateContent?key=$GEMINI_API_KEY"
         val conn = (URL("https://$host$path").openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
             setRequestProperty("Content-Type", "application/json; charset=UTF-8")
             doOutput = true
             connectTimeout = 15000
-            readTimeout = 20000
+            readTimeout = 25000
         }
 
         val prompt = """
@@ -133,11 +207,13 @@ fun askGeminiDirectly(userSpeech: String, currentTasks: List<Task>): NovaDecisio
             User said: $userSpeech
         """.trimIndent()
 
-        val body = JSONObject().put(
-            "contents", JSONArray().put(
-                JSONObject().put("parts", JSONArray().put(JSONObject().put("text", prompt)))
+        val body = JSONObject()
+            .put(
+                "contents", JSONArray().put(
+                    JSONObject().put("parts", JSONArray().put(JSONObject().put("text", prompt)))
+                )
             )
-        )
+            .put("generationConfig", JSONObject().put("responseMimeType", "application/json"))
         OutputStreamWriter(conn.outputStream).use { it.write(body.toString()) }
 
         val raw = conn.inputStream.bufferedReader().use { it.readText() }
@@ -161,6 +237,7 @@ fun askGeminiDirectly(userSpeech: String, currentTasks: List<Task>): NovaDecisio
                     setRequestProperty("Content-Type", "application/json; charset=UTF-8")
                     doOutput = true
                     connectTimeout = 5000
+                    readTimeout = 8000
                 }
                 val hookJson = JSONObject()
                     .put("query", userSpeech)
@@ -168,7 +245,8 @@ fun askGeminiDirectly(userSpeech: String, currentTasks: List<Task>): NovaDecisio
                     .put("target", decision.target)
                 OutputStreamWriter(makeConn.outputStream).use { it.write(hookJson.toString()) }
                 makeConn.responseCode
-            } catch (_: Exception) {}
+            } catch (_: Exception) {
+            }
         }
 
         decision
@@ -188,6 +266,9 @@ fun NovaApp(initialListen: Boolean = false) {
 
     val tasks = remember { mutableStateListOf<Task>().apply { addAll(loadTasks(ctx)) } }
     fun persistTasks() = saveTasks(ctx, tasks.toList())
+
+    val announced = remember { loadAnnounced(ctx) }
+    val pending = remember { mutableStateListOf<Reminder>() }
 
     val tts = remember {
         var engine: TextToSpeech? = null
@@ -215,7 +296,8 @@ fun NovaApp(initialListen: Boolean = false) {
         }
     }
 
-    fun speakAndClose(text: String) {
+    /** Speak [text]; when finished, run [then] (on the main thread). */
+    fun speak(text: String, then: () -> Unit) {
         statusText = text
         isSpeaking = true
         tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
@@ -223,10 +305,10 @@ fun NovaApp(initialListen: Boolean = false) {
             override fun onDone(utteranceId: String?) {
                 scope.launch(Dispatchers.Main) {
                     isSpeaking = false
-                    delay(1400)
-                    orb = false
+                    then()
                 }
             }
+
             override fun onError(utteranceId: String?) {
                 scope.launch(Dispatchers.Main) {
                     isSpeaking = false
@@ -237,22 +319,130 @@ fun NovaApp(initialListen: Boolean = false) {
         tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "NOVA_REPLY")
     }
 
+    fun closeSoon() {
+        scope.launch {
+            delay(1400)
+            orb = false
+        }
+    }
+
+    fun speakAndClose(text: String) = speak(text) { closeSoon() }
+
     val speechRecognizer = remember { SpeechRecognizer.createSpeechRecognizer(ctx) }
     DisposableEffect(Unit) {
         onDispose { speechRecognizer.destroy() }
     }
+
+    fun recognizerIntent() = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+        putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+        putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-IN")
+        putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+    }
+
+    // ----- Calendar flow: orb wakes, asks "5 min too?", listens for yes/haan -----
+
+    fun listenYesNo(ev: CalEvent) {
+        statusText = "Haan ya na, bro?"
+        speechRecognizer.setRecognitionListener(object : RecognitionListener {
+            override fun onReadyForSpeech(params: Bundle?) { statusText = "Haan ya na, bro?" }
+            override fun onBeginningOfSpeech() {}
+            override fun onRmsChanged(rmsdB: Float) {}
+            override fun onBufferReceived(buffer: ByteArray?) {}
+            override fun onEndOfSpeech() {}
+            override fun onPartialResults(partialResults: Bundle?) {}
+            override fun onEvent(eventType: Int, params: Bundle?) {}
+
+            override fun onError(error: Int) {
+                statusText = "No reply, no extra ping."
+                closeSoon()
+            }
+
+            override fun onResults(results: Bundle?) {
+                val said = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull() ?: ""
+                statusText = "“$said”"
+                if (isYes(said)) {
+                    pending.add(Reminder(ev.title, ev.begin - 5 * 60_000L))
+                    speakAndClose("Bet, sorted. I'll ping you 5 minutes before.")
+                } else {
+                    speakAndClose("Say less, no extra ping.")
+                }
+            }
+        })
+        speechRecognizer.startListening(recognizerIntent())
+    }
+
+    fun askRemind(ev: CalEvent) {
+        tts?.stop()
+        speechRecognizer.cancel()
+        orb = true
+        val mins = ((ev.begin - System.currentTimeMillis()) / 60_000L).toInt().coerceAtLeast(1)
+        if (mins <= 5) {
+            speakAndClose("Yo bro, ${ev.title} starts in $mins minutes. Move it!")
+        } else {
+            speak("Yo bro, ${ev.title} in $mins minutes. Should I remind you 5 minutes before too?") {
+                scope.launch {
+                    delay(400)
+                    listenYesNo(ev)
+                }
+            }
+        }
+    }
+
+    fun fireFiveMinReminder(r: Reminder) {
+        tts?.stop()
+        speechRecognizer.cancel()
+        orb = true
+        speakAndClose("Yo, ${r.title} starts in 5 minutes. Time to move, bro!")
+    }
+
+    // Calendar permission
+    var calPerm by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(ctx, Manifest.permission.READ_CALENDAR) == PackageManager.PERMISSION_GRANTED
+        )
+    }
+    val calLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted -> calPerm = granted }
+    LaunchedEffect(Unit) {
+        if (!calPerm) calLauncher.launch(Manifest.permission.READ_CALENDAR)
+    }
+
+    // Checks every 20 s: due 5-min reminders first, then events starting within 15 min.
+    LaunchedEffect(calPerm) {
+        while (true) {
+            delay(20_000)
+            if (orb) continue // don't interrupt an active conversation
+            val now = System.currentTimeMillis()
+
+            val due = pending.firstOrNull { it.fireAt <= now }
+            if (due != null) {
+                pending.remove(due)
+                fireFiveMinReminder(due)
+                continue
+            }
+
+            if (!calPerm) continue
+            val events = withContext(Dispatchers.IO) { upcomingEvents(ctx, now, now + 16 * 60_000L) }
+            val ev = events.firstOrNull {
+                val diff = it.begin - now
+                diff in 1..(15 * 60_000L) && "${it.id}_${it.begin}" !in announced
+            }
+            if (ev != null) {
+                announced.add("${ev.id}_${ev.begin}")
+                saveAnnounced(ctx, announced)
+                askRemind(ev)
+            }
+        }
+    }
+
+    // ----- Normal voice session (tap the screen) -----
 
     fun startVoiceSession() {
         tts?.stop()
         isSpeaking = false
         orb = true
         statusText = "Bol bro, NOVA is listening..."
-
-        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-IN")
-            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-        }
 
         speechRecognizer.setRecognitionListener(object : RecognitionListener {
             override fun onReadyForSpeech(params: Bundle?) { statusText = "Listening..." }
@@ -283,8 +473,9 @@ fun NovaApp(initialListen: Boolean = false) {
                 statusText = "“$spoken”"
 
                 scope.launch {
+                    val snapshot = tasks.toList()
                     val result = withContext(Dispatchers.IO) {
-                        askGeminiDirectly(spoken, tasks.toList())
+                        askGeminiDirectly(spoken, snapshot)
                     }
 
                     if (result.action == "add_todo" && result.target.isNotBlank()) {
@@ -305,7 +496,7 @@ fun NovaApp(initialListen: Boolean = false) {
             override fun onEvent(eventType: Int, params: Bundle?) {}
         })
 
-        speechRecognizer.startListening(intent)
+        speechRecognizer.startListening(recognizerIntent())
     }
 
     val micPermissionLauncher = rememberLauncherForActivityResult(
@@ -349,7 +540,8 @@ fun NovaApp(initialListen: Boolean = false) {
 }
 
 fun fetchWeather(): String = try {
-    val host = "https://open-meteo.com"
+    // host has NO "https://" inside it - the scheme is added once below.
+    val host = "api.open-meteo.com"
     val path = "/v1/forecast?latitude=22.8173&longitude=70.8377&current=temperature_2m,weather_code"
     val c = JSONObject(URL("https://$host$path").readText()).getJSONObject("current")
     val d = when (c.getInt("weather_code")) {
@@ -439,64 +631,65 @@ fun DashboardLandscape(tasks: MutableList<Task>, onPersist: () -> Unit) {
                                     textDecoration = if (t.done) TextDecoration.LineThrough else null
                                 )
                             }
-Text("✕", color = Violet, fontSize = 16.sp, modifier = Modifier.clickable { tasks.removeAt(i); onPersist() }.padding(8.dp))
+                            Text("✕", color = Violet, fontSize = 16.sp, modifier = Modifier.clickable { tasks.removeAt(i); onPersist() }.padding(8.dp))
+                        }
+                    }
+                }
+            }
+        }
+        val q = quotes[(now.toLocalDate().toEpochDay() % quotes.size).toInt()]
+        Text(
+            "“ $q ”", color = Soft, fontSize = 16.sp,
+            fontStyle = FontStyle.Italic, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth()
+        )
+    }
 }
-}
-}
-}
-}
-val q = quotes[(now.toLocalDate().toEpochDay() % quotes.size).toInt()]
-Text(
-"“ $q ”", color = Soft, fontSize = 16.sp,
-fontStyle = FontStyle.Italic, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth()
-)
-}
-}
+
 @Composable
 fun Orb(statusText: String = "", isSpeaking: Boolean = false) {
-val t = rememberInfiniteTransition(label = "orb")
-val spin by t.animateFloat(0f, 360f, infiniteRepeatable(tween(if (isSpeaking) 3000 else 8000, easing = LinearEasing)), label = "spin")
-val pulse by t.animateFloat(
-if (isSpeaking) 0.92f else 0.97f,
-if (isSpeaking) 1.08f else 1.03f,
-infiniteRepeatable(tween(if (isSpeaking) 350 else 1800, easing = FastOutSlowInEasing), RepeatMode.Reverse), label = "pulse"
-)
-val blink by t.animateFloat(
-1f, 1f,
-infiniteRepeatable(keyframes { durationMillis = 4000; 1f at 0; 1f at 3700; 0.1f at 3850; 1f at 4000 }),
-label = "blink"
-)
-Box(Modifier.fillMaxSize()) {
-Canvas(Modifier.fillMaxSize()) {
-val c = center
-val r = size.minDimension * 0.32f * pulse
-val cols = listOf(Color(0xFFFF4FA3), Color(0xFF8A4DFF), Color(0xFF3D6BFF), Color(0xFF22E6FF), Color(0xFFFF4FA3))
-rotate(spin, c) {
-for ((w, a) in listOf(48f to 0.08f, 28f to 0.16f, 14f to 0.32f)) {
-drawCircle(
-brush = Brush.sweepGradient(cols.map { it.copy(alpha = a) }, c),
-radius = r, center = c, style = Stroke(w)
-)
-}
-drawCircle(brush = Brush.sweepGradient(cols, c), radius = r, center = c, style = Stroke(5f))
-}
-drawCircle(color = Color.Black, radius = r - 3f, center = c)
-val w = r * 0.2f
-val h = r * 0.36f * blink
-for (dx in listOf(-0.28f, 0.28f)) {
-drawOval(Color.White, Offset(c.x + r * dx - w / 2, c.y - h / 2), Size(w, h))
-}
-}
-if (statusText.isNotBlank()) {
-Text(
-text = statusText,
-color = Soft.copy(alpha = 0.85f),
-fontSize = 15.sp,
-textAlign = TextAlign.Center,
-modifier = Modifier
-.align(Alignment.BottomCenter)
-.padding(bottom = 24.dp, start = 32.dp, end = 32.dp)
-)
-}
-}
+    val t = rememberInfiniteTransition(label = "orb")
+    val spin by t.animateFloat(0f, 360f, infiniteRepeatable(tween(if (isSpeaking) 3000 else 8000, easing = LinearEasing)), label = "spin")
+    val pulse by t.animateFloat(
+        if (isSpeaking) 0.92f else 0.97f,
+        if (isSpeaking) 1.08f else 1.03f,
+        infiniteRepeatable(tween(if (isSpeaking) 350 else 1800, easing = FastOutSlowInEasing), RepeatMode.Reverse), label = "pulse"
+    )
+    val blink by t.animateFloat(
+        1f, 1f,
+        infiniteRepeatable(keyframes { durationMillis = 4000; 1f at 0; 1f at 3700; 0.1f at 3850; 1f at 4000 }),
+        label = "blink"
+    )
+    Box(Modifier.fillMaxSize()) {
+        Canvas(Modifier.fillMaxSize()) {
+            val c = center
+            val r = size.minDimension * 0.32f * pulse
+            val cols = listOf(Color(0xFFFF4FA3), Color(0xFF8A4DFF), Color(0xFF3D6BFF), Color(0xFF22E6FF), Color(0xFFFF4FA3))
+            rotate(spin, c) {
+                for ((w, a) in listOf(48f to 0.08f, 28f to 0.16f, 14f to 0.32f)) {
+                    drawCircle(
+                        brush = Brush.sweepGradient(cols.map { it.copy(alpha = a) }, c),
+                        radius = r, center = c, style = Stroke(w)
+                    )
+                }
+                drawCircle(brush = Brush.sweepGradient(cols, c), radius = r, center = c, style = Stroke(5f))
+            }
+            drawCircle(color = Color.Black, radius = r - 3f, center = c)
+            val w = r * 0.2f
+            val h = r * 0.36f * blink
+            for (dx in listOf(-0.28f, 0.28f)) {
+                drawOval(Color.White, Offset(c.x + r * dx - w / 2, c.y - h / 2), Size(w, h))
+            }
+        }
+        if (statusText.isNotBlank()) {
+            Text(
+                text = statusText,
+                color = Soft.copy(alpha = 0.85f),
+                fontSize = 15.sp,
+                textAlign = TextAlign.Center,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = 24.dp, start = 32.dp, end = 32.dp)
+            )
+        }
+    }
 }

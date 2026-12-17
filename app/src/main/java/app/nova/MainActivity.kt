@@ -1,86 +1,4 @@
 
-package app.nova
-
-import android.Manifest
-import android.content.Context
-import android.content.Intent
-import android.content.pm.PackageManager
-import android.os.Bundle
-import android.speech.RecognitionListener
-import android.speech.RecognizerIntent
-import android.speech.SpeechRecognizer
-import android.speech.tts.TextToSpeech
-import android.speech.tts.UtteranceProgressListener
-import android.view.WindowManager
-import androidx.activity.ComponentActivity
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.compose.setContent
-import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.Crossfade
-import androidx.compose.animation.core.*
-import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Text
-import androidx.compose.runtime.*
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.drawscope.rotate
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.FontStyle
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.text.style.TextDecoration
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
-import androidx.core.content.ContextCompat
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import org.json.JSONArray
-import org.json.JSONObject
-import java.io.OutputStreamWriter
-import java.net.HttpURLConnection
-import java.net.URL
-import java.time.LocalDateTime
-import java.time.format.DateTimeFormatter
-import java.util.Locale
-
-// 1. private const val GEMINI_KEY_PART1 = "AQ.Ab8RN6JguBRqm50lnx4CWJjoxu_"
-private const val GEMINI_KEY_PART2 = "F4awj4sJFOV0INJYj57D8tA"
-private const val GEMINI_API_KEY = AQ.Ab8RN6JguBRqm50lnx4CWJjoxu_ + F4awj4sJFOV0INJYj57D8tA
-
-
-// 2. YOUR MAKE.COM WEBHOOK (For Sheets, Calendar, Plug, Echo Music):
-private const val MAKE_WEBHOOK_URL = "https://hook.eu1.make.com/as9qu4mu3kaat8f17ppuki4ohisslpur"
-
-class MainActivity : ComponentActivity() {
-    override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        val autoListen = intent?.getBooleanExtra("auto_listen", false) ?: false
-        setContent { NovaApp(initialListen = autoListen) }
-    }
-}
-
 private val Violet = Color(0xFFB794F6)
 private val Soft = Color(0xFFE9D8FD)
 
@@ -126,7 +44,7 @@ fun saveTasks(ctx: Context, list: List<Task>) {
 data class NovaDecision(val reply: String, val action: String = "chat", val target: String = "")
 
 fun askGeminiDirectly(userSpeech: String, currentTasks: List<Task>): NovaDecision {
-    if (!GEMINI_API_KEY.startsWith("AIza")) {
+    if (GEMINI_API_KEY.isBlank()) {
         return NovaDecision("Yo bro, paste your Gemini API key in MainActivity first!")
     }
     return try {
@@ -172,8 +90,7 @@ fun askGeminiDirectly(userSpeech: String, currentTasks: List<Task>): NovaDecisio
             target = parsed.optString("target", "")
         )
 
-        // Fire Make.com webhook in background if an external action is triggered
-        if (decision.action != "chat" && MAKE_WEBHOOK_URL.startsWith("http")) {
+        if (decision.action != "chat") {
             try {
                 val makeConn = (URL(MAKE_WEBHOOK_URL).openConnection() as HttpURLConnection).apply {
                     requestMethod = "POST"
@@ -208,7 +125,6 @@ fun NovaApp(initialListen: Boolean = false) {
     val tasks = remember { mutableStateListOf<Task>().apply { addAll(loadTasks(ctx)) } }
     fun persistTasks() = saveTasks(ctx, tasks.toList())
 
-    // Best Female Neural Voice Setup
     val tts = remember {
         var engine: TextToSpeech? = null
         engine = TextToSpeech(ctx) { status ->
@@ -228,59 +144,237 @@ fun NovaApp(initialListen: Boolean = false) {
         }
         engine
     }
-Column(Modifier.fillMaxSize().padding(horizontal = 32.dp, vertical = 20.dp)) {
-Text("✦  N O V A", color = Violet, fontSize = 14.sp)
-Row(Modifier.weight(1f).fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-Column(Modifier.weight(1f)) {
-Row(verticalAlignment = Alignment.Bottom) {
-Text(now.format(DateTimeFormatter.ofPattern("hh:mm")), color = Soft, fontSize = 72.sp, fontWeight = FontWeight.Bold)
-Spacer(Modifier.width(8.dp))
-Text(now.format(DateTimeFormatter.ofPattern("a")), color = Violet, fontSize = 20.sp, modifier = Modifier.padding(bottom = 12.dp))
+    DisposableEffect(Unit) {
+        onDispose {
+            tts?.stop()
+            tts?.shutdown()
+        }
+    }
+
+    fun speakAndClose(text: String) {
+        statusText = text
+        isSpeaking = true
+        tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+            override fun onStart(utteranceId: String?) {}
+            override fun onDone(utteranceId: String?) {
+                scope.launch(Dispatchers.Main) {
+                    isSpeaking = false
+                    delay(1400)
+                    orb = false
+                }
+            }
+            override fun onError(utteranceId: String?) {
+                scope.launch(Dispatchers.Main) {
+                    isSpeaking = false
+                    orb = false
+                }
+            }
+        })
+        tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "NOVA_REPLY")
+    }
+
+    val speechRecognizer = remember { SpeechRecognizer.createSpeechRecognizer(ctx) }
+    DisposableEffect(Unit) {
+        onDispose { speechRecognizer.destroy() }
+    }
+
+    fun startVoiceSession() {
+        tts?.stop()
+        isSpeaking = false
+        orb = true
+        statusText = "Bol bro, NOVA is listening..."
+
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-IN")
+            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+        }
+
+        speechRecognizer.setRecognitionListener(object : RecognitionListener {
+            override fun onReadyForSpeech(params: Bundle?) { statusText = "Listening..." }
+            override fun onBeginningOfSpeech() {}
+            override fun onRmsChanged(rmsdB: Float) {}
+            override fun onBufferReceived(buffer: ByteArray?) {}
+            override fun onEndOfSpeech() { statusText = "Thinking..." }
+
+            override fun onPartialResults(partialResults: Bundle?) {
+                val partial = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
+                if (!partial.isNullOrBlank()) statusText = "“$partial”"
+            }
+
+            override fun onError(error: Int) {
+                statusText = "Didn't catch that..."
+                scope.launch {
+                    delay(1200)
+                    orb = false
+                }
+            }
+
+            override fun onResults(results: Bundle?) {
+                val spoken = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull() ?: ""
+                if (spoken.isBlank()) {
+                    orb = false
+                    return
+                }
+                statusText = "“$spoken”"
+
+                scope.launch {
+                    val result = withContext(Dispatchers.IO) {
+                        askGeminiDirectly(spoken, tasks.toList())
+                    }
+
+                    if (result.action == "add_todo" && result.target.isNotBlank()) {
+                        tasks.add(Task(result.target, false))
+                        persistTasks()
+                    } else if (result.action == "complete_todo" && result.target.isNotBlank()) {
+                        val idx = tasks.indexOfFirst { it.title.contains(result.target, ignoreCase = true) }
+                        if (idx != -1) {
+                            tasks[idx] = tasks[idx].copy(done = true)
+                            persistTasks()
+                        }
+                    }
+
+                    speakAndClose(result.reply)
+                }
+            }
+
+            override fun onEvent(eventType: Int, params: Bundle?) {}
+        })
+
+        speechRecognizer.startListening(intent)
+    }
+
+    val micPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) startVoiceSession() else statusText = "Mic permission needed, bro"
+    }
+
+    fun triggerNova() {
+        val hasPerm = ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        if (hasPerm) startVoiceSession() else micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+    }
+
+    LaunchedEffect(initialListen) {
+        if (initialListen) triggerNova()
+    }
+
+    Box(
+        Modifier
+            .fillMaxSize()
+            .background(Color.Black)
+            .clickable {
+                if (orb) {
+                    speechRecognizer.cancel()
+                    tts?.stop()
+                    isSpeaking = false
+                    orb = false
+                } else {
+                    triggerNova()
+                }
+            }
+    ) {
+        Crossfade(targetState = orb, animationSpec = tween(500), label = "mode") { isOrb ->
+            if (isOrb) {
+                Orb(statusText = statusText, isSpeaking = isSpeaking)
+            } else {
+                DashboardLandscape(tasks = tasks, onPersist = { persistTasks() })
+            }
+        }
+    }
 }
-Text(now.format(DateTimeFormatter.ofPattern("EEE, d MMM yyyy")), color = Soft, fontSize = 18.sp, letterSpacing = 3.sp)
-Spacer(Modifier.height(16.dp))
-Text(wx, color = Violet, fontSize = 16.sp)
+
+fun fetchWeather(): String = try {
+    val host = "https://open-meteo.com"
+    val path = "/v1/forecast?latitude=22.8173&longitude=70.8377&current=temperature_2m,weather_code"
+    val c = JSONObject(URL("https://$host$path").readText()).getJSONObject("current")
+    val d = when (c.getInt("weather_code")) {
+        0 -> "Clear"
+        1, 2 -> "Partly cloudy"
+        3 -> "Overcast"
+        45, 48 -> "Fog"
+        in 51..67 -> "Rain"
+        in 71..77 -> "Snow"
+        in 80..82 -> "Showers"
+        in 95..99 -> "Thunderstorm"
+        else -> "—"
+    }
+    "${Math.round(c.getDouble("temperature_2m"))}°C · $d · Morbi"
+} catch (e: Exception) {
+    "Weather offline"
 }
-Spacer(Modifier.width(32.dp))
-Column(
-Modifier.weight(1f).background(Color(0x1AB794F6), RoundedCornerShape(24.dp)).padding(16.dp)
-) {
-Row(verticalAlignment = Alignment.CenterVertically) {
-Text("To-Do List", color = Violet, fontSize = 20.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
-Text("+", color = Violet, fontSize = 30.sp, modifier = Modifier.clickable { adding = !adding }.padding(horizontal = 12.dp))
-}
-if (adding) {
-BasicTextField(
-value = draft,
-onValueChange = { draft = it },
-singleLine = true,
-textStyle = TextStyle(color = Soft, fontSize = 16.sp),
-cursorBrush = SolidColor(Violet),
-keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-keyboardActions = KeyboardActions(onDone = { submit() }),
-modifier = Modifier.fillMaxWidth().focusRequester(focus).padding(vertical = 8.dp),
-decorationBox = { inner ->
-Box {
-if (draft.isEmpty()) Text("Type a task, then tap Done", color = Color(0x88E9D8FD), fontSize = 16.sp)
-inner()
-}
-}
-)
-}
-Column(Modifier.heightIn(max = 220.dp).verticalScroll(rememberScrollState())) {
-tasks.forEachIndexed { i, t ->
-Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-Row(
-Modifier.weight(1f).clickable { tasks[i] = t.copy(done = !t.done); onPersist() },
-verticalAlignment = Alignment.CenterVertically
-) {
-Text(if (t.done) "●" else "○", color = Violet, fontSize = 18.sp)
-Spacer(Modifier.width(12.dp))
-Text(
-t.title, color = if (t.done) Violet else Soft, fontSize = 16.sp,
-textDecoration = if (t.done) TextDecoration.LineThrough else null
-)
-}
+
+@Composable
+fun DashboardLandscape(tasks: MutableList<Task>, onPersist: () -> Unit) {
+    val now by produceState(LocalDateTime.now()) {
+        while (true) { value = LocalDateTime.now(); delay(1000) }
+    }
+    val wx by produceState("Loading weather…") {
+        while (true) { value = withContext(Dispatchers.IO) { fetchWeather() }; delay(30 * 60_000L) }
+    }
+    var adding by remember { mutableStateOf(false) }
+    var draft by remember { mutableStateOf("") }
+    val focus = remember { FocusRequester() }
+    LaunchedEffect(adding) { if (adding) focus.requestFocus() }
+
+    fun submit() {
+        if (draft.isNotBlank()) { tasks.add(Task(draft.trim(), false)); onPersist() }
+        draft = ""; adding = false
+    }
+
+    Column(Modifier.fillMaxSize().padding(horizontal = 32.dp, vertical = 20.dp)) {
+        Text("✦  N O V A", color = Violet, fontSize = 14.sp)
+        Row(Modifier.weight(1f).fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Row(verticalAlignment = Alignment.Bottom) {
+                    Text(now.format(DateTimeFormatter.ofPattern("hh:mm")), color = Soft, fontSize = 72.sp, fontWeight = FontWeight.Bold)
+                    Spacer(Modifier.width(8.dp))
+                    Text(now.format(DateTimeFormatter.ofPattern("a")), color = Violet, fontSize = 20.sp, modifier = Modifier.padding(bottom = 12.dp))
+                }
+                Text(now.format(DateTimeFormatter.ofPattern("EEE, d MMM yyyy")), color = Soft, fontSize = 18.sp, letterSpacing = 3.sp)
+                Spacer(Modifier.height(16.dp))
+                Text(wx, color = Violet, fontSize = 16.sp)
+            }
+            Spacer(Modifier.width(32.dp))
+            Column(
+                Modifier.weight(1f).background(Color(0x1AB794F6), RoundedCornerShape(24.dp)).padding(16.dp)
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("To-Do List", color = Violet, fontSize = 20.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                    Text("+", color = Violet, fontSize = 30.sp, modifier = Modifier.clickable { adding = !adding }.padding(horizontal = 12.dp))
+                }
+                if (adding) {
+                    BasicTextField(
+                        value = draft,
+                        onValueChange = { draft = it },
+                        singleLine = true,
+                        textStyle = TextStyle(color = Soft, fontSize = 16.sp),
+                        cursorBrush = SolidColor(Violet),
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                        keyboardActions = KeyboardActions(onDone = { submit() }),
+                        modifier = Modifier.fillMaxWidth().focusRequester(focus).padding(vertical = 8.dp),
+                        decorationBox = { inner ->
+                            Box {
+                                if (draft.isEmpty()) Text("Type a task, then tap Done", color = Color(0x88E9D8FD), fontSize = 16.sp)
+                                inner()
+                            }
+                        }
+                    )
+                }
+                Column(Modifier.heightIn(max = 220.dp).verticalScroll(rememberScrollState())) {
+                    tasks.forEachIndexed { i, t ->
+                        Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Row(
+                                Modifier.weight(1f).clickable { tasks[i] = t.copy(done = !t.done); onPersist() },
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(if (t.done) "●" else "○", color = Violet, fontSize = 18.sp)
+                                Spacer(Modifier.width(12.dp))
+                                Text(
+                                    t.title, color = if (t.done) Violet else Soft, fontSize = 16.sp,
+                                    textDecoration = if (t.done) TextDecoration.LineThrough else null
+                                )
+                            }
 Text("✕", color = Violet, fontSize = 16.sp, modifier = Modifier.clickable { tasks.removeAt(i); onPersist() }.padding(8.dp))
 }
 }
@@ -342,4 +436,3 @@ modifier = Modifier
 }
 }
 }
-

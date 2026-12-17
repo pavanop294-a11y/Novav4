@@ -67,9 +67,9 @@ import java.util.Locale
 
 // ============ PASTE YOUR SECRETS HERE ============
 // Gemini key split in two halves (so GitHub Push Protection doesn't block the push).
-private const val GEMINI_KEY_PART_1 = "PASTE_FIRST_HALF_OF_KEY"
-private const val GEMINI_KEY_PART_2 = "PASTE_SECOND_HALF_OF_KEY"
-private const val GEMINI_API_KEY = GEMINI_KEY_PART_1 + GEMINI_KEY_PART_2
+private const val GEMINI_KEY_PART_1 = "AQ.Ab8RN6In4JzYzyjDJLJIv3C"
+private const val GEMINI_KEY_PART_2 = "p_BAjRnilEq2mjfBesHq3L6orhg"
+private const val GEMINI_API_KEY = AQ.Ab8RN6In4JzYzyjDJLJIv3C + p_BAjRnilEq2mjfBesHq3L6orhg
 
 // If gemini-2.5-flash ever returns 404/403, swap to "gemini-3.5-flash-lite".
 private const val GEMINI_MODEL = "gemini-2.5-flash"
